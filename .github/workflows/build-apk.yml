@@ -1,22 +1,29 @@
-name: Build NSB Pro Debug APK
+name: NSB Pro Auto Release
 on:
   push:
     branches: [main]
+    paths: ['NSB*.zip', '.github/workflows/build-apk.yml']
   workflow_dispatch:
 permissions:
-  contents: read
+  contents: write
+concurrency:
+  group: nsb-release
+  cancel-in-progress: false
 jobs:
-  build:
+  release:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Extract source
+      - name: Select source
+        shell: bash
         run: |
-          mkdir -p "$RUNNER_TEMP/nsb"
-          source=$(find . -maxdepth 1 -type f -name 'NSB[0-9]*.zip' | sort -V | tail -n 1)
+          set -euo pipefail
+          source=$(find . -maxdepth 1 -type f -printf '%f\n' | grep -E '^NSB[0-9]+\.zip$' | sort -V | tail -1)
           test -n "$source"
+          mkdir -p "$RUNNER_TEMP/nsb"
           unzip -q "$source" -d "$RUNNER_TEMP/nsb"
           test -f "$RUNNER_TEMP/nsb/settings.gradle"
+          echo "SOURCE_CODE=${source#NSB}" | sed 's/\.zip$//' >> "$GITHUB_ENV"
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -26,10 +33,48 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-      - run: gradle --no-daemon -p "$RUNNER_TEMP/nsb" assembleDebug
-      - run: cp "$RUNNER_TEMP/nsb/app/build/outputs/apk/debug/app-debug.apk" NSB-Pro-debug.apk
-      - uses: actions/upload-artifact@v4
-        with:
-          name: NSB-Pro-debug
-          path: NSB-Pro-debug.apk
-          if-no-files-found: error
+      - name: Build release
+        run: gradle --no-daemon -p "$RUNNER_TEMP/nsb" assembleRelease
+      - name: Sign and verify APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          ks="$RUNNER_TEMP/nsb-signing.p12"
+          trap 'rm -f "$ks"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$ks"
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          apk="$RUNNER_TEMP/nsb/app/build/outputs/apk/release/app-release-unsigned.apk"
+          test -f "$apk"
+          "$tools/zipalign" -P 16 -f 4 "$apk" "$RUNNER_TEMP/aligned.apk"
+          "$tools/apksigner" sign --ks "$ks" --ks-key-alias "$KEY_ALIAS" --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEY_PASSWORD --out NSB-Pro.apk "$RUNNER_TEMP/aligned.apk"
+          "$tools/apksigner" verify --verbose NSB-Pro.apk
+          info=$("$tools/aapt" dump badging NSB-Pro.apk | head -n 1)
+          code=$(sed -n "s/.*versionCode='\([^']*\)'.*/\1/p" <<< "$info")
+          version=$(sed -n "s/.*versionName='\([^']*\)'.*/\1/p" <<< "$info")
+          [[ "$info" == *"name='com.nsb.pro'"* ]]
+          [[ "$code" == "$SOURCE_CODE" ]]
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          mv NSB-Pro.apk "NSB${code}.apk"
+          echo "APK=NSB${code}.apk" >> "$GITHUB_ENV"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "VERSION_CODE=$code" >> "$GITHUB_ENV"
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo 'Release already exists; increase version before publishing.'
+            exit 1
+          fi
+          sha=$(sha256sum "$APK" | cut -d ' ' -f1)
+          jq -n --arg version "$VERSION" --argjson code "$VERSION_CODE" --arg apk "$APK" --arg sha "$sha" '{versionName:$version,versionCode:$code,apk:$apk,sha256:$sha}' > update.json
+          gh release create "$tag" "$APK" update.json --target "$GITHUB_SHA" --title "NSB Pro $VERSION" --generate-notes --latest
